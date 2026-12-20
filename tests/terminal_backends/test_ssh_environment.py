@@ -144,6 +144,147 @@ class TestBuildSSHCommand:
         assert env._snapshot_excluded_passthrough_names() == ()
 
 
+def _fish_decode_single_quoted(encoded: str) -> str:
+    """Reference decoder for fish single-quoted tokens: inside ``'...'`` fish escapes ONLY
+    ``\\`` and ``'`` (as ``\\\\`` and ``\\'``), and there is no adjacent-quote splicing, so any
+    ``'"'"'`` in the encoded text or a bare quote/backslash is a parse failure in real fish.
+    A passing round trip through the encoder under test therefore means fish-safe."""
+    if len(encoded) < 2 or not (encoded.startswith("'") and encoded.endswith("'")):
+        raise ValueError(f"not a single-quoted token: {encoded!r}")
+    body = encoded[1:-1]
+    out, i = [], 0
+    while i < len(body):
+        ch = body[i]
+        if ch == "'":
+            raise ValueError(f"unescaped quote inside token: {encoded!r}")
+        if ch == "\\":
+            i += 1
+            if i >= len(body) or body[i] not in ("\\", "'"):
+                raise ValueError(f"escape fish would not apply: {encoded!r}")
+            out.append(body[i])
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class TestRemoteLoginShellQuoting:
+    """fish-safe remote quoting (macbook host, UserShell=/opt/homebrew/bin/fish): sshd runs the
+    remote command under the user's LOGIN shell, and fish mangles POSIX quote splices."""
+
+    @pytest.fixture(autouse=True)
+    def _mock_connection(self, monkeypatch):
+        monkeypatch.setattr("terminal_backends.ssh.subprocess.run",
+                            lambda *a, **k: subprocess.CompletedProcess([], 0))
+        monkeypatch.setattr("terminal_backends.ssh.subprocess.Popen",
+                            lambda *a, **k: MagicMock(stdout=iter([]),
+                                                      stderr=iter([]),
+                                                      stdin=MagicMock()))
+        monkeypatch.setattr("terminal_backends.environment.time.sleep", lambda _: None)
+
+    @pytest.mark.parametrize("text", [
+        "echo 'SSH connection established'",
+        "{ echo $$ > /tmp/x.pid; } 2>/dev/null\n__hermes_rc=$?; rm -f /tmp/x.pid",
+        "it's \"quoted\" $HOME `tick` \\back; echo injected | tee",
+        "ends with backslash\\",
+        "",
+        "'leading and trailing quotes'",
+        "unïcödé ✓",
+    ])
+    def test_fish_quote_round_trip(self, text):
+        from terminal_backends.remote_common import fish_quote
+        encoded = fish_quote(text)
+        assert '"\'"\'' not in encoded  # POSIX splice must never appear
+        assert _fish_decode_single_quoted(encoded) == text
+
+    @pytest.mark.parametrize("text", ["plain", "with space", "it's 'q' \\x", ""])
+    def test_quote_arg_dispatch(self, text):
+        from terminal_backends.remote_common import fish_quote, quote_arg
+        assert quote_arg(text, "") == shlex.quote(text)
+        assert quote_arg(text, "/bin/bash") == shlex.quote(text)
+        assert quote_arg(text, "fish") == fish_quote(text)
+        # Basename + case-insensitive path matching.
+        assert quote_arg(text, "/opt/homebrew/bin/fish") == fish_quote(text)
+        assert quote_arg(text, " FISH ") == fish_quote(text)
+
+    def test_constructor_normalizes_remote_login_shell(self):
+        assert SSHEnvironment(host="h", user="u")._remote_login_shell == ""
+        assert (SSHEnvironment(host="h", user="u", remote_login_shell="/opt/homebrew/bin/fish ")
+                ._remote_login_shell == "fish")
+
+    def _capture_run_bash_tail(self, monkeypatch, env, payload):
+        captured = {}
+
+        def _fake_popen(cmd, stdin_data=None, **kwargs):
+            captured["cmd"] = cmd
+            return MagicMock()
+
+        # Strip the exec-group wrapper: this test pins argv quoting, not the wrapper's content.
+        monkeypatch.setattr(ssh_env, "record_exec_group", lambda cmd, pidfile: cmd)
+        monkeypatch.setattr(ssh_env, "_popen_bash", _fake_popen)
+        env._run_bash(payload)
+        return captured["cmd"][-3:]
+
+    def test_run_bash_fish_quotes_the_script(self, monkeypatch):
+        payload = "echo 'don\\'t' | grep t; rm -rf $HOME/x y"
+        env = SSHEnvironment(host="h", user="u", remote_login_shell="fish")
+        tail = self._capture_run_bash_tail(monkeypatch, env, payload)
+        assert tail[:2] == ["bash", "-c"]
+        assert '"\'"\'' not in tail[2]
+        assert _fish_decode_single_quoted(tail[2]) == payload
+
+    def test_run_bash_default_quoting_is_unchanged(self, monkeypatch):
+        """Regression guard: no remote_login_shell -> byte-identical POSIX quoting."""
+        payload = "echo 'don\\'t' | grep t; rm -rf $HOME/x y"
+        env = SSHEnvironment(host="h", user="u")
+        tail = self._capture_run_bash_tail(monkeypatch, env, payload)
+        assert tail[:2] == ["bash", "-c"]
+        assert tail[2] == shlex.quote(payload)
+
+    def _capture_kill_remote_arg(self, monkeypatch, env, pidfile):
+        captured = {}
+        monkeypatch.setattr(ssh_env, "launch_remote_kill",
+                            lambda argv, **kw: captured.setdefault("argv", argv))
+        proc = MagicMock()
+        proc._hermes_exec_pidfile = pidfile
+        env._kill_process(proc)
+        return captured["argv"][-1]
+
+    def test_kill_process_fish_quotes_the_kill_script(self, monkeypatch):
+        from terminal_backends.remote_common import exec_group_kill_script
+        pidfile = "/tmp/hermes-exec/f.pid"
+        env = SSHEnvironment(host="h", user="u", remote_login_shell="/opt/homebrew/bin/fish")
+        remote = self._capture_kill_remote_arg(monkeypatch, env, pidfile)
+        assert remote.startswith("bash -c ")
+        assert _fish_decode_single_quoted(remote[len("bash -c "):]) == exec_group_kill_script(pidfile)
+
+    def test_kill_process_default_quoting_is_unchanged(self, monkeypatch):
+        from terminal_backends.remote_common import exec_group_kill_script
+        pidfile = "/tmp/hermes-exec/f.pid"
+        env = SSHEnvironment(host="h", user="u")
+        remote = self._capture_kill_remote_arg(monkeypatch, env, pidfile)
+        assert remote == shlex.join(["bash", "-c", exec_group_kill_script(pidfile)])
+
+    def test_mkdir_rm_helpers_follow_the_login_shell(self):
+        from terminal_backends.remote_common import fish_quote
+        from terminal_backends.file_sync import quoted_mkdir_command, quoted_rm_command
+        dirs = ["/home/u/.hermes", "/a b/'q"]
+        assert quoted_mkdir_command(dirs, login_shell="fish") == "mkdir -p " + " ".join(
+            fish_quote(d) for d in dirs)
+        assert quoted_rm_command(dirs, login_shell="fish") == "rm -f " + " ".join(
+            fish_quote(d) for d in dirs)
+        # Default stays POSIX, bit for bit.
+        assert quoted_mkdir_command(dirs) == "mkdir -p " + " ".join(shlex.quote(d) for d in dirs)
+        assert quoted_rm_command(dirs) == "rm -f " + " ".join(shlex.quote(d) for d in dirs)
+
+    def test_backends_thread_the_config_key(self):
+        from terminal_backends import backends
+        assert ("remote_login_shell", "ssh_login_shell", "") in backends._SSH_KEYS
+        cfg = backends._ssh_config_from_config({"ssh_login_shell": "fish"})
+        assert cfg["remote_login_shell"] == "fish"
+        assert backends._ssh_config_from_config({})["remote_login_shell"] == ""
+
+
 class TestControlSocketPath:
     """Regression tests for issue #11840.
 
