@@ -293,3 +293,20 @@ def ensure_lazy_dep(extra: str) -> None:
         pm.ensure_import(extra)
     except Exception as e:
         raise ImportError(str(e))
+
+
+def fish_quote(text: str) -> str:
+    """fish single-quote form of *text*: inside ``'...'`` fish escapes ONLY ``\\`` (``\\\\``)
+    and ``'`` (``\\'``); adjacent-quoted word splicing (``'a'"'"'b'``) is not valid fish and
+    must never be produced."""
+    return "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def quote_arg(text: str, login_shell: str) -> str:
+    """``shlex.quote(text)``, or :func:`fish_quote` when the remote login shell is fish
+    (sshd runs the remote command string under the user's LOGIN shell)."""
+    if os.path.basename(login_shell.strip()).lower() == "fish":
+        return fish_quote(text)
+    return shlex.quote(text)
+
+

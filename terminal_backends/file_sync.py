@@ -9,7 +9,6 @@ import hashlib
 import logging
 import os
 import posixpath
-import shlex
 import shutil
 import signal
 import stat
@@ -31,6 +30,7 @@ import psutil
 from agent.skill_utils import EXCLUDED_SKILL_DIRS
 from hermes_constants import get_hermes_home
 from terminal_backends.environment import _file_mtime_key
+from terminal_backends.remote_common import quote_arg
 from terminal_backends.teardown_scope import profile_home_scope, teardown_in_progress
 from utils import mtime_is_racy
 
@@ -215,14 +215,14 @@ def _credential_host_paths() -> set[str]:
         for entry in mounts if isinstance(entry, dict) and entry.get("host_path")}
 
 
-def quoted_rm_command(remote_paths: list[str]) -> str:
+def quoted_rm_command(remote_paths: list[str], login_shell: str = "") -> str:
     """Build a shell ``rm -f`` command for a batch of remote paths."""
-    return "rm -f " + " ".join(shlex.quote(p) for p in remote_paths)
+    return "rm -f " + " ".join(quote_arg(p, login_shell) for p in remote_paths)
 
 
-def quoted_mkdir_command(dirs: list[str]) -> str:
+def quoted_mkdir_command(dirs: list[str], login_shell: str = "") -> str:
     """Build a shell ``mkdir -p`` command for a batch of directories."""
-    return "mkdir -p " + " ".join(shlex.quote(d) for d in dirs)
+    return "mkdir -p " + " ".join(quote_arg(d, login_shell) for d in dirs)
 
 
 def unique_parent_dirs(files: list[tuple[str, str]]) -> list[str]:
