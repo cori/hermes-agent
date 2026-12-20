@@ -59,7 +59,8 @@ _SUPPORTED_VERCEL_RUNTIMES = ("node24", "node22", "python3.13")
 _SSH_KEYS = (("host", "ssh_host", ""), ("user", "ssh_user", ""), ("port", "ssh_port", 22),
              ("key", "ssh_key", ""), ("persistent", "ssh_persistent", True),
              ("sync_files", "ssh_sync_files", True), ("passthrough_env", "ssh_passthrough_env", True),
-             ("allow_empty_user", "ssh_allow_empty_user", False))
+             ("allow_empty_user", "ssh_allow_empty_user", False),
+             ("remote_login_shell", "ssh_login_shell", ""))
 _RESOURCE_KEYS = (("cpu", "container_cpu", 1), ("memory", "container_memory", 5120),
                   ("disk", "container_disk", 51200), ("persistent_filesystem", "container_persistent", True))
 _CONTAINER_KEYS = (
@@ -219,7 +220,8 @@ def _build_ssh_env(*, cwd, timeout, ssh_config, probe_only=False, **_):
                            key_path=ssh_config.get("key", ""), cwd=cwd, timeout=timeout, probe_only=probe_only,
                            sync_files=ssh_config.get("sync_files", True),
                            persistent=ssh_config.get("persistent", True),
-                           passthrough_env=ssh_config.get("passthrough_env", True))
+                           passthrough_env=ssh_config.get("passthrough_env", True),
+                           remote_login_shell=ssh_config.get("remote_login_shell", ""))
 
 
 def _stamp_sandbox_home(env_obj, provider, cwd) -> None:

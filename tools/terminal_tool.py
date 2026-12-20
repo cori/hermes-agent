@@ -1027,6 +1027,8 @@ def _get_env_config() -> dict[str, Any]:
         "ssh_key": _tenv("TERMINAL_SSH_KEY", ""),
         "ssh_sync_files": _tenv_bool("TERMINAL_SSH_SYNC_FILES", "true"),
         "ssh_passthrough_env": _tenv_bool("TERMINAL_SSH_PASSTHROUGH_ENV", "true"),
+        # Remote host's login shell basename (e.g. fish); empty = POSIX quoting.
+        "ssh_login_shell": _tenv("TERMINAL_SSH_LOGIN_SHELL", ""),
         # Exported env carries across commands (cwd always does). SSH follows
         # terminal.persistent_shell; local has its own knob. Both default on.
         "ssh_persistent": _tenv_bool(

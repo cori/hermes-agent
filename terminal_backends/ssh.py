@@ -4,7 +4,6 @@ import contextlib
 import hashlib
 import logging
 import os
-import shlex
 import shutil
 import stat
 import subprocess
@@ -21,7 +20,7 @@ from terminal_backends.file_sync import (
     FileSyncManager, iter_sync_files, quoted_mkdir_command, quoted_rm_command, unique_parent_dirs)
 from terminal_backends.remote_common import (
     bash_argv, client_env_with, exec_group_kill_script, launch_remote_kill, load_hermes_env_vars, prepend_unset,
-    record_exec_group, resolve_passthrough_env, run_capture, wait_remote_kills)
+    quote_arg, record_exec_group, resolve_passthrough_env, run_capture, wait_remote_kills)
 from utils.spill_safety import ensure_owned_private_dir
 
 logger = logging.getLogger(__name__)
@@ -126,6 +125,9 @@ class SSHEnvironment(BaseEnvironment):
     # they stay out of the remote snapshot under multiplex.
     _profile_scoped_passthrough = True
     _passwordless_sudo_probe_supported = True
+    # Remote LOGIN-shell basename; sshd runs every remote command string under it. Class default
+    # keeps __new__-built test doubles POSIX; __init__ overrides it from remote_login_shell.
+    _remote_login_shell = ""
     # cleanup() only closes the ControlMaster sockets: a nohup'd background job keeps running on
     # the host and the next execute() reconnects, so its poller still collects the real exit.
     cleanup_stops_processes = False
@@ -133,7 +135,7 @@ class SSHEnvironment(BaseEnvironment):
     def __init__(self, host: str, user: str, cwd: str = "~",
                  timeout: int = 60, port: int = 22, key_path: str = "",
                  probe_only: bool = False, sync_files: bool = True, persistent: bool = True,
-                 passthrough_env: bool = True):
+                 passthrough_env: bool = True, remote_login_shell: str = ""):
         from terminal_backends.config import coerce_ssh_remote_cwd
 
         # cwd may be a raw terminal.cwd naming a directory on the machine running Hermes; coercion is
@@ -142,6 +144,9 @@ class SSHEnvironment(BaseEnvironment):
         self._passthrough_env = passthrough_env
         if not passthrough_env:
             self._profile_scoped_passthrough = False
+        # sshd runs every remote command string under the user's LOGIN shell; when that shell is
+        # fish, POSIX quote splices must become fish single-quote escapes (config-driven only).
+        self._remote_login_shell = os.path.basename(remote_login_shell.strip()).lower()
         self.host, self.user, self.port, self.key_path = host, user, port, key_path
         self.control_dir, self._owns_control_dir = _open_control_dir()
         # Short, deterministic socket name: the path must stay under macOS's 104-byte sun_path
@@ -266,12 +271,13 @@ class SSHEnvironment(BaseEnvironment):
     def _ensure_remote_dirs(self) -> None:
         """Create base ~/.hermes directory tree on remote in one SSH call."""
         base = f"{self._remote_home}/.hermes"
-        self._run_ssh(quoted_mkdir_command([base, f"{base}/skills", f"{base}/credentials", f"{base}/cache"]),
+        self._run_ssh(quoted_mkdir_command([base, f"{base}/skills", f"{base}/credentials", f"{base}/cache"],
+                                           self._remote_login_shell),
                       timeout=10)
 
     def _scp_upload(self, host_path: str, remote_path: str) -> None:
         """Upload a single file via scp over ControlMaster."""
-        self._run_ssh(f"mkdir -p {shlex.quote(str(Path(remote_path).parent))}", timeout=10)
+        self._run_ssh(f"mkdir -p {quote_arg(str(Path(remote_path).parent), self._remote_login_shell)}", timeout=10)
         scp_cmd = ["scp"] + (["-o", f"ControlPath={self.control_socket}"] if _SSH_MULTIPLEX else [])
         scp_cmd += self._target_flags("-P") + [host_path, f"{self._target}:{remote_path}"]
         result = run_capture(scp_cmd, timeout=30)
@@ -286,7 +292,7 @@ class SSHEnvironment(BaseEnvironment):
         base = f"{self._remote_home}/.hermes"
         parents = unique_parent_dirs(files)
         if parents:
-            self._run_ssh_checked(quoted_mkdir_command(parents), 30, "remote mkdir failed",
+            self._run_ssh_checked(quoted_mkdir_command(parents, self._remote_login_shell), 30, "remote mkdir failed",
                                   f"Remote directory setup on {self.host}")
 
         # Symlink staging avoids fragile GNU tar --transform rules. On Windows
@@ -311,7 +317,7 @@ class SSHEnvironment(BaseEnvironment):
 
             # --no-overwrite-dir keeps tar from stamping the staging dir's mode onto
             # existing dirs (e.g. /home/<user>); a umask-002 0775 home breaks sshd StrictModes.
-            ssh_cmd = self._build_ssh_command() + [f"tar xf - --no-overwrite-dir -C {shlex.quote(base)}"]
+            ssh_cmd = self._build_ssh_command() + [f"tar xf - --no-overwrite-dir -C {quote_arg(base, self._remote_login_shell)}"]
             tar_proc = subprocess.Popen(["tar", "-chf", "-", "-C", staging, "."], stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
@@ -355,7 +361,7 @@ class SSHEnvironment(BaseEnvironment):
         # "socket ignored" and some builds exit 2, which failed every sync-back and left a
         # multi-GB temp tar behind on each retry. Exclude them up front.
         ssh_cmd = self._build_ssh_command() + [
-            f"tar cf - --exclude='*.sock' -C / {shlex.quote(rel_base)}"]
+            f"tar cf - --exclude='*.sock' -C / {quote_arg(rel_base, self._remote_login_shell)}"]
         with open(dest, "wb") as f:
             result = subprocess.run(ssh_cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.PIPE, timeout=120, check=False)
         if result.returncode != 0:
@@ -371,7 +377,7 @@ class SSHEnvironment(BaseEnvironment):
                                   f"File sync from {self.host}")
 
     def _ssh_delete(self, remote_paths: list[str]) -> None:
-        self._run_ssh_checked(quoted_rm_command(remote_paths), 10, "remote rm failed",
+        self._run_ssh_checked(quoted_rm_command(remote_paths, self._remote_login_shell), 10, "remote rm failed",
                               f"Remote file cleanup on {self.host}")
 
     def _before_execute(self) -> None:
@@ -391,7 +397,7 @@ class SSHEnvironment(BaseEnvironment):
         )
         pidfile = f"{self.get_temp_dir().rstrip('/')}/.hermes-exec-{uuid.uuid4().hex}.pid"
         script = record_exec_group(prepend_unset(cmd_string, unset_names), pidfile)
-        cmd = self._build_ssh_command(send_env=values) + bash_argv(shlex.quote(script), login)
+        cmd = self._build_ssh_command(send_env=values) + bash_argv(quote_arg(script, self._remote_login_shell), login)
         client_env = client_env_with(values)
         proc = _popen_bash(cmd, stdin_data, env=client_env) if client_env is not None else _popen_bash(cmd, stdin_data)
         proc._hermes_exec_pidfile = pidfile  # ty: ignore[missing-attribute]  # kill metadata, not a pipe
@@ -404,7 +410,10 @@ class SSHEnvironment(BaseEnvironment):
         trip (``launch_remote_kill``); the base ``_force_kill_process`` (hard exit) lands here too."""
         pidfile = getattr(proc, "_hermes_exec_pidfile", None)
         if pidfile:
-            argv = self._build_ssh_command() + [shlex.join(bash_argv(exec_group_kill_script(pidfile)))]
+            # Manual join, not shlex.join: the kill script must be quoted for the remote
+            # LOGIN shell exactly once (shlex.join would double an already fish-quoted arg).
+            argv = self._build_ssh_command() + [
+                "bash -c " + quote_arg(exec_group_kill_script(pidfile), self._remote_login_shell)]
             killer = launch_remote_kill(argv, label="ssh-remote-kill")
             if killer is not None:
                 self._pending_remote_kills = [*(p for p in self._pending_remote_kills if p.poll() is None), killer]

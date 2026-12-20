@@ -103,6 +103,21 @@ def bash_argv(cmd_string: str, login: bool = False) -> list[str]:
     return ["bash", "-l", "-c", cmd_string] if login else ["bash", "-c", cmd_string]
 
 
+def fish_quote(text: str) -> str:
+    """fish single-quote form of *text*: inside ``'...'`` fish escapes ONLY ``\\`` (``\\\\``)
+    and ``'`` (``\\'``); adjacent-quoted word splicing (``'a'"'"'b'``) is not valid fish and
+    must never be produced."""
+    return "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def quote_arg(text: str, login_shell: str) -> str:
+    """``shlex.quote(text)``, or :func:`fish_quote` when the remote login shell is fish
+    (sshd runs the remote command string under the user's LOGIN shell)."""
+    if os.path.basename(login_shell.strip()).lower() == "fish":
+        return fish_quote(text)
+    return shlex.quote(text)
+
+
 # Killing the local client of a spawn-per-call backend (``ssh``, ``docker exec``) does not signal
 # the command it started on the other side: sshd sends nothing to a session without a pty and moby
 # leaves the exec'd process alone, so a timed-out or interrupted command kept running there. The
