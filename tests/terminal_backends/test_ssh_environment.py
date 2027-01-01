@@ -297,6 +297,28 @@ class TestRemoteLoginShellQuoting:
         assert backends._ssh_config_from_config({})["remote_login_shell"] == ""
 
 
+class TestTarExtractFlags:
+    def test_bulk_upload_drops_the_gnu_only_tar_flag_on_bsdtar_remotes(self, monkeypatch):
+        """macOS's bsdtar rejects --no-overwrite-dir and fails the whole extract ("sync failed,
+        rolled back state" on every command to a Mac remote); GNU or an unknown tar keeps it."""
+        versions = {"bsdtar": "bsdtar 3.5.3 - libarchive 3.7.4 zlib/1.2.12", "gnu": "tar (GNU tar) 1.35"}
+        asked: list[str] = []
+
+        def fake_run_ssh(self, cmd, timeout):
+            asked.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout=versions[getattr(self, "_tar_flavor", "gnu")], stderr="")
+
+        monkeypatch.setattr(SSHEnvironment, "_run_ssh", fake_run_ssh)
+        env = SSHEnvironment(host="mac", user="u")
+        env._tar_flavor = "bsdtar"
+        assert env._tar_extract_flags() == []
+        assert env._tar_extract_flags() == []  # asked once per environment
+        assert asked.count("tar --version") == 1  # asked once per environment (the rest is the connect probe)
+        env = SSHEnvironment(host="linux", user="u")
+        env._tar_flavor = "gnu"
+        assert env._tar_extract_flags() == ["--no-overwrite-dir"]
+
+
 class TestControlSocketPath:
     """Regression tests for issue #11840.
 

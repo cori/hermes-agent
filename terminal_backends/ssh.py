@@ -279,10 +279,26 @@ class SSHEnvironment(BaseEnvironment):
         """Upload a single file via scp over ControlMaster."""
         self._run_ssh(f"mkdir -p {quote_arg(str(Path(remote_path).parent), self._remote_login_shell)}", timeout=10)
         scp_cmd = ["scp"] + (["-o", f"ControlPath={self.control_socket}"] if _SSH_MULTIPLEX else [])
-        scp_cmd += self._target_flags("-P") + [host_path, f"{self._target}:{remote_path}"]
+        scp_cmd += self._target_flags("-P") + ["--", host_path, f"{self._target}:{remote_path}"]
         result = run_capture(scp_cmd, timeout=30)
         if result.returncode != 0:
             raise _sync_error(f"scp failed: {result.stderr.strip()}", f"File sync to {self._target}")
+
+    def _tar_extract_flags(self) -> list[str]:
+        """``--no-overwrite-dir`` only where the remote tar is GNU's: macOS's bsdtar rejects it
+        outright ("Option --no-overwrite-dir is not supported") and fails the whole extract, so every
+        file sync to a Mac remote rolled back. An unreadable or unknown ``tar --version`` keeps the
+        flag (the GNU behaviour). Asked once per environment."""
+        cached = getattr(self, "_tar_extract_flags_cache", None)
+        if cached is None:
+            try:
+                version = (self._run_ssh("tar --version", timeout=10).stdout or "").lower()
+            except Exception:
+                version = ""
+            bsd = "bsdtar" in version or "libarchive" in version
+            cached = [] if bsd else ["--no-overwrite-dir"]
+            self._tar_extract_flags_cache = cached
+        return list(cached)
 
     def _ssh_bulk_upload(self, files: list[tuple[str, str]]) -> None:
         """Upload many files in one tar-over-SSH stream: local ``tar c`` piped through one SSH
@@ -317,7 +333,8 @@ class SSHEnvironment(BaseEnvironment):
 
             # --no-overwrite-dir keeps tar from stamping the staging dir's mode onto
             # existing dirs (e.g. /home/<user>); a umask-002 0775 home breaks sshd StrictModes.
-            ssh_cmd = self._build_ssh_command() + [f"tar xf - --no-overwrite-dir -C {quote_arg(base, self._remote_login_shell)}"]
+            ssh_cmd = self._build_ssh_command() + [
+                "tar xf - " + " ".join([*self._tar_extract_flags(), "-C", quote_arg(base, self._remote_login_shell)])]
             tar_proc = subprocess.Popen(["tar", "-chf", "-", "-C", staging, "."], stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
